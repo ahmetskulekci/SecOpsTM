@@ -1,0 +1,429 @@
+# Copyright 2025 ellipse2v
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Parser, validation, and SL-A mapping tests for optional OT zone attributes."""
+
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+import yaml
+
+from threat_analysis.core.cve_service import CVEService
+from threat_analysis.core.model_parser import ModelParser
+from threat_analysis.core.model_validator import ModelValidator
+from threat_analysis.core.models_module import ThreatModel
+from threat_analysis.core.ot_model import (
+    OtModelError,
+    boundary_is_zone,
+    declared_value,
+    is_declared,
+    normalize_purdue_level,
+    normalize_security_level,
+)
+from threat_analysis.core.sl_a_mapping import (
+    SlaMappingError,
+    estimate_sl_a,
+    load_sl_a_mapping,
+    validate_sl_a_mapping,
+)
+from threat_analysis.validate import ThreatModelValidator, validate_model_dir
+
+TEMPLATE_MODEL = """
+# System Model: Plain IT
+
+## Boundaries
+- **Internal**: isTrusted=True, description="Office network"
+
+## Actors
+- **User**: boundary=Internal, description="Employee"
+
+## Servers
+- **WebApp**: boundary=Internal, type=web-server, description="App"
+
+## Dataflows
+- **User to App**: from=User, to=WebApp, protocol=HTTPS
+"""
+
+OT_MODEL = """
+# System Model: Hydro Unit
+
+## Boundaries
+- **Enterprise**: isTrusted=True, purdue_level=4, sl_t=1, description="Corporate IT"
+- **ICS DMZ**: isTrusted=False, purdue_level="3.5", sl_t=2, sl_a=1, zone_owner="OT ops", description="DMZ"
+- **Unit Control**: isTrusted=True, purdue_level=1, sl_t=[3,3,3,2,2,2,3], sl_a=2, description="PLCs"
+
+## Conduits
+- **Vendor-Remote-Access**: sl_t=2, remote_access=True, description="OEM VPN into the DMZ"
+
+## Actors
+- **Turbine OEM**: boundary="ICS DMZ", description="Vendor"
+
+## Servers
+- **Jump-Host**: boundary="ICS DMZ", type=workstation, mfa_enabled=True, description="Jump host"
+- **PLC**: boundary="Unit Control", type=plc, description="Governor PLC"
+- **Historian**: boundary="Enterprise", type=database, description="Corporate historian replica"
+
+## Dataflows
+- **OEM-VPN-to-Jump**: from="Turbine OEM", to="Jump-Host", protocol="RDP", conduit="Vendor-Remote-Access"
+- **Jump-to-PLC**: from="Jump-Host", to="PLC", protocol="Modbus", conduit="Undeclared-Shop-Floor"
+"""
+
+
+@pytest.fixture
+def cve_service():
+    return MagicMock(spec=CVEService)
+
+
+def _parse(markdown: str, cve_service) -> ThreatModel:
+    tm = ThreatModel("OT test", "ot", cve_service=cve_service)
+    ModelParser(tm, tm.mitre_mapper).parse_markdown(markdown)
+    return tm
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        (3.5, 3.5),
+        ("3.5", 3.5),
+        (" 3.5 ", 3.5),
+        (3, 3),
+        ("3", 3),
+        (3.0, 3),
+        ("3.0", 3),
+        (0, 0),
+        ("5", 5),
+        (None, None),
+    ],
+)
+def test_purdue_level_normalizes_numeric_and_string_forms(raw, expected):
+    assert normalize_purdue_level(raw) == expected
+    assert type(normalize_purdue_level(raw)) is type(expected) or expected is None
+
+
+@pytest.mark.parametrize("raw", [3.1, "3.1", 6, -1, "dmz", True, "L3"])
+def test_purdue_level_rejects_values_outside_the_allowed_set(raw):
+    with pytest.raises(OtModelError):
+        normalize_purdue_level(raw)
+
+
+def test_security_level_scalar_and_vectors_normalize_to_seven_tuple():
+    assert normalize_security_level(2) == (2, 2, 2, 2, 2, 2, 2)
+    assert normalize_security_level("2") == (2, 2, 2, 2, 2, 2, 2)
+    assert normalize_security_level([3, 3, 3, 2, 2, 2, 3]) == (3, 3, 3, 2, 2, 2, 3)
+    assert normalize_security_level(["3", "3", "3", "2", "2", "2", "3"]) == (3, 3, 3, 2, 2, 2, 3)
+    assert normalize_security_level("3,3,3,2,2,2,3") == (3, 3, 3, 2, 2, 2, 3)
+    assert normalize_security_level(None) is None
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [5, -1, 2.5, [1, 2, 3], [1, 2, 3, 4, 5, 6, 7, 0], "1,2,3", [0, 0, 0, 0, 0, 0, 9], True],
+)
+def test_security_level_rejects_out_of_range_and_wrong_length(raw):
+    with pytest.raises(OtModelError):
+        normalize_security_level(raw, "sl_t")
+
+
+def test_existing_model_without_ot_attributes_is_unchanged(cve_service):
+    tm = _parse(TEMPLATE_MODEL, cve_service)
+    validator = ModelValidator(tm)
+    errors = validator.validate()
+    assert errors == []
+    assert validator.warnings == []
+    assert tm.ot_errors == []
+    assert tm.conduits == {}
+
+    boundary = tm.boundaries["internal"]["boundary"]
+    assert boundary.purdue_level is None
+    assert boundary.sl_t is None
+    assert boundary.sl_a is None
+    assert boundary.zone_owner is None
+    assert boundary.is_zone is False
+    assert boundary_is_zone(tm.boundaries["internal"]) is False
+    assert getattr(tm.dataflows[0], "conduit", None) is None
+
+
+def test_parser_reads_zones_conduits_and_normalizes_levels(cve_service):
+    tm = _parse(OT_MODEL, cve_service)
+    validator = ModelValidator(tm)
+    assert validator.validate() == []
+    assert validator.warnings == []
+
+    enterprise = tm.boundaries["enterprise"]["boundary"]
+    assert enterprise.purdue_level == 4
+    assert enterprise.sl_t == (1, 1, 1, 1, 1, 1, 1)
+    assert enterprise.is_zone is True
+
+    dmz = tm.boundaries["ics dmz"]["boundary"]
+    assert dmz.purdue_level == 3.5
+    assert dmz.sl_a == (1, 1, 1, 1, 1, 1, 1)
+    assert dmz.zone_owner == "OT ops"
+    assert dmz.is_zone is True
+
+    unit = tm.boundaries["unit control"]["boundary"]
+    assert unit.sl_t == (3, 3, 3, 2, 2, 2, 3)
+    assert unit.sl_a == (2, 2, 2, 2, 2, 2, 2)
+
+    conduit = tm.conduits["vendor-remote-access"]
+    assert conduit["sl_t"] == (2, 2, 2, 2, 2, 2, 2)
+    assert conduit["remote_access"] is True
+    assert tm.conduit_is_declared("Vendor-Remote-Access") is True
+
+    flows = {flow.name: flow for flow in tm.dataflows}
+    assert flows["OEM-VPN-to-Jump"].conduit == "Vendor-Remote-Access"
+    # Undeclared conduit names are accepted; PR 2 can report them later.
+    assert flows["Jump-to-PLC"].conduit == "Undeclared-Shop-Floor"
+    assert tm.conduit_is_declared("Undeclared-Shop-Floor") is False
+
+
+def test_quoted_vector_alias_and_unquoted_purdue_float(cve_service):
+    markdown = """
+## Boundaries
+- **DMZ**: purdue_level=3.5, sl_t="3,3,3,2,2,2,3", description="ICS DMZ"
+
+## Servers
+- **Historian**: boundary=DMZ, type=database, description="Historian"
+"""
+    tm = _parse(markdown, cve_service)
+    assert ModelValidator(tm).validate() == []
+    dmz = tm.boundaries["dmz"]["boundary"]
+    assert dmz.purdue_level == 3.5
+    assert dmz.sl_t == (3, 3, 3, 2, 2, 2, 3)
+
+
+def test_invalid_purdue_and_sl_are_validation_errors(cve_service):
+    markdown = """
+## Boundaries
+- **Bad Level**: purdue_level=3.2, sl_t=9, description="Invalid"
+- **Short Vector**: sl_t=[1,2,3], description="Too short"
+
+## Servers
+- **A**: boundary="Bad Level", description="A"
+- **B**: boundary="Short Vector", description="B"
+"""
+    tm = _parse(markdown, cve_service)
+    errors = ModelValidator(tm).validate()
+    joined = " ".join(errors)
+    assert "purdue_level" in joined
+    assert "sl_t" in joined
+    assert any("exactly 7" in error for error in errors)
+
+
+def test_sl_a_without_sl_t_is_a_warning_not_an_error(cve_service):
+    markdown = """
+## Boundaries
+- **DMZ**: purdue_level=3.5, sl_a=1, description="Achieved level without a target"
+
+## Servers
+- **Jump**: boundary=DMZ, description="Jump host"
+"""
+    tm = _parse(markdown, cve_service)
+    validator = ModelValidator(tm)
+    assert validator.validate() == []
+    assert any("sl_a is set without sl_t" in warning for warning in validator.warnings)
+
+
+def test_conduits_section_must_be_registered_or_it_would_be_skipped(cve_service):
+    markdown = """
+## Boundaries
+- **DMZ**: purdue_level=3.5, sl_t=2, description="DMZ"
+
+## Conduits
+- **Plant-Link**: sl_t=2, description="Level 3 to DMZ"
+
+## Servers
+- **Historian**: boundary=DMZ, description="Historian"
+"""
+    tm = _parse(markdown, cve_service)
+    assert "plant-link" in tm.conduits
+    assert tm.conduits["plant-link"]["description"] == "Level 3 to DMZ"
+
+
+def test_explicit_declaration_tracking_ignores_defaults(cve_service):
+    markdown = """
+## Boundaries
+- **Zone**: sl_t=2, description="Zone"
+
+## Servers
+- **Declared MFA**: boundary=Zone, mfa_enabled=True, description="MFA written"
+- **Default MFA**: boundary=Zone, description="MFA omitted"
+
+## Actors
+- **User**: boundary=Zone, description="User"
+
+## Dataflows
+- **Declared Encrypted**: from=User, to="Declared MFA", protocol=HTTPS, is_encrypted=True
+- **Protocol Default**: from=User, to="Default MFA", protocol=HTTPS
+"""
+    tm = _parse(markdown, cve_service)
+    declared = next(s for s in tm.servers if s["name"] == "Declared MFA")
+    defaulted = next(s for s in tm.servers if s["name"] == "Default MFA")
+    assert is_declared(declared, "mfa_enabled") is True
+    assert declared_value(declared, "mfa_enabled") is True
+    assert is_declared(defaulted, "mfa_enabled") is False
+    assert declared_value(defaulted, "mfa_enabled") is None
+
+    flows = {flow.name: flow for flow in tm.dataflows}
+    assert is_declared(flows["Declared Encrypted"], "is_encrypted") is True
+    assert is_declared(flows["Protocol Default"], "is_encrypted") is False
+
+
+def test_bundled_sl_a_mapping_loads_and_names_control_sources():
+    mapping = load_sl_a_mapping()
+    assert mapping["foundational_requirements"] == ["IAC", "UC", "SI", "DC", "RDF", "TRE", "RA"]
+    assert mapping["controls"]["mfa_enabled"]["source"] == "model"
+    assert mapping["controls"]["patch_level"]["source"] == "bom"
+    assert mapping["controls"]["detection_level"]["source"] == "bom"
+    assert mapping["controls"]["is_encrypted"]["source"] == "model"
+
+
+def test_sl_a_mapping_rejects_missing_source_and_unknown_fr():
+    base = load_sl_a_mapping()
+    broken = {
+        "foundational_requirements": list(base["foundational_requirements"]),
+        "controls": {
+            "mfa_enabled": {
+                "source": "spreadsheet",
+                "element": "server",
+                "attribute": "mfa_enabled",
+                "match": {True: {"IAC": 2}},
+            }
+        },
+    }
+    with pytest.raises(SlaMappingError, match="source"):
+        validate_sl_a_mapping(broken)
+
+    broken["controls"]["mfa_enabled"]["source"] = "model"
+    broken["controls"]["mfa_enabled"]["match"] = {True: {"XX": 2}}
+    with pytest.raises(SlaMappingError, match="foundational requirement"):
+        validate_sl_a_mapping(broken)
+
+
+def test_sl_a_estimate_counts_only_declared_controls_and_reads_bom(cve_service):
+    markdown = """
+## Boundaries
+- **Zone**: sl_t=2, description="Zone"
+
+## Servers
+- **Declared MFA**: boundary=Zone, mfa_enabled=True, description="MFA written"
+- **Default MFA**: boundary=Zone, description="MFA omitted"
+"""
+    tm = _parse(markdown, cve_service)
+    declared_only = [s for s in tm.servers if s["name"] == "Declared MFA"]
+    default_only = [s for s in tm.servers if s["name"] == "Default MFA"]
+
+    declared_estimate = estimate_sl_a(declared_only)
+    default_estimate = estimate_sl_a(default_only)
+    assert declared_estimate[0] == 2  # IAC from explicit mfa_enabled=True
+    assert declared_estimate[1] == 2  # UC
+    assert default_estimate == (0, 0, 0, 0, 0, 0, 0)
+
+    bom_estimate = estimate_sl_a(
+        default_only,
+        bom_by_server={"Default MFA": {"patch_level": "current", "detection_level": "high"}},
+    )
+    assert bom_estimate[2] >= 2  # SI from patch_level / detection_level
+    assert bom_estimate[5] == 3  # TRE from detection_level=high
+
+
+def test_cli_validator_accepts_ot_model_and_warns_on_sl_a_without_sl_t(tmp_path: Path):
+    model_dir = tmp_path / "ot"
+    model_dir.mkdir()
+    (model_dir / "BOM").mkdir()
+    (model_dir / "model.md").write_text(
+        """
+# System Model: OT CLI
+
+## Boundaries
+- **DMZ**: isTrusted=False, type=network-on-prem, purdue_level=3.5, sl_a=1, description="DMZ"
+
+## Actors
+- **Vendor**: boundary=DMZ, authenticity=credentials, description="OEM"
+
+## Servers
+- **Jump**: boundary=DMZ, type=workstation, machine=virtual, classification=INTERNAL, description="Jump"
+
+## Dataflows
+- **Vendor Jump**: from=Vendor, to=Jump, protocol=RDP, conduit="Vendor-Remote-Access"
+""",
+        encoding="utf-8",
+    )
+    (model_dir / "BOM" / "jump.yaml").write_text(
+        yaml.dump({"asset": "Jump", "os_version": "Linux"}),
+        encoding="utf-8",
+    )
+    failures, warnings = validate_model_dir(str(model_dir))
+    assert failures == 0
+    assert warnings >= 1
+
+    validator = ThreatModelValidator(str(model_dir))
+    validator._load_model()
+    assert "Vendor-Remote-Access" not in validator._model.conduits
+    assert validator._model.dataflows["Vendor Jump"]["conduit"] == "Vendor-Remote-Access"
+
+
+def test_cli_validator_rejects_invalid_purdue_level(tmp_path: Path):
+    model_dir = tmp_path / "bad"
+    model_dir.mkdir()
+    (model_dir / "BOM").mkdir()
+    (model_dir / "model.md").write_text(
+        """
+# System Model: Bad Purdue
+
+## Boundaries
+- **Zone**: isTrusted=True, type=network-on-prem, purdue_level=9, description="Bad"
+
+## Actors
+- **User**: boundary=Zone, authenticity=credentials, description="User"
+
+## Servers
+- **App**: boundary=Zone, type=web-server, machine=virtual, classification=INTERNAL, description="App"
+""",
+        encoding="utf-8",
+    )
+    (model_dir / "BOM" / "app.yaml").write_text(
+        yaml.dump({"asset": "App", "os_version": "Linux"}),
+        encoding="utf-8",
+    )
+    failures, _ = validate_model_dir(str(model_dir))
+    assert failures >= 1
+
+
+def test_cli_existing_minimal_model_has_no_ot_warnings(tmp_path: Path):
+    model_dir = tmp_path / "plain"
+    model_dir.mkdir()
+    (model_dir / "BOM").mkdir()
+    (model_dir / "model.md").write_text(
+        """
+# System Model: Plain
+
+## Boundaries
+- **Internal**: isTrusted=True, type=network-on-prem, description="Internal"
+
+## Actors
+- **User**: boundary=Internal, authenticity=credentials, description="User"
+
+## Servers
+- **WebApp**: boundary=Internal, type=web-server, machine=virtual, classification=INTERNAL, description="App"
+""",
+        encoding="utf-8",
+    )
+    (model_dir / "BOM" / "webapp.yaml").write_text(
+        yaml.dump({"asset": "WebApp", "os_version": "Linux"}),
+        encoding="utf-8",
+    )
+    failures, warnings = validate_model_dir(str(model_dir))
+    assert failures == 0
+    assert warnings == 0

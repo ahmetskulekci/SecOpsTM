@@ -56,6 +56,12 @@ from threat_analysis.core.dsl_constants import (
     SEVERITY_MULTIPLIER_MIN,
     SEVERITY_MULTIPLIER_MAX,
 )
+from threat_analysis.core.ot_model import (
+    OtModelError,
+    normalize_purdue_level,
+    normalize_security_level,
+    sl_a_without_sl_t_warning,
+)
 
 # Project-wide asset type registry (also read by AssetTechniqueMapper and
 # config_generator). Types declared there are valid Server.type values.
@@ -99,6 +105,7 @@ class ParsedModel:
     severity_multipliers: Dict[str, float] = field(default_factory=dict)
     context: Dict[str, Any] = field(default_factory=dict)
     submodels: List[str] = field(default_factory=list)
+    conduits: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
 
 def _parse_key_value_params(params_str: str) -> Dict[str, Any]:
@@ -174,6 +181,7 @@ def _parse_model_md(content: str) -> ParsedModel:
     model.servers = _parse_section('Servers')
     model.data_objects = _parse_section('Data')
     model.dataflows = _parse_section('Dataflows')
+    model.conduits = _parse_section('Conduits')
     model.protocol_styles = _parse_section('Protocol Styles')
 
     for body_line in sections.get('Severity Multipliers', '').splitlines():
@@ -204,6 +212,7 @@ class ThreatModelValidator:
         self.model_dir = Path(model_dir)
         self.verbose = verbose
         self.results: List[ValidationResult] = []
+        self.warnings: List[str] = []
         self._model: Optional[ParsedModel] = None
         self._model_content: str = ""
         self._model_file: Path = Path()
@@ -218,6 +227,10 @@ class ThreatModelValidator:
     def _fail(self, message: str, **kw: Any) -> None:
         self.results.append(ValidationResult(passed=False, message=message, **kw))
         print(f"  ✗ {message}")
+
+    def _warn(self, message: str) -> None:
+        self.warnings.append(message)
+        print(f"  ⚠ {message}")
 
     def _load_model(self) -> bool:
         model_file = self.model_dir / 'model.md'
@@ -388,6 +401,55 @@ class ThreatModelValidator:
                 )
                 break
 
+    def _check_ot_attributes(self) -> None:
+        """Validate optional IEC 62443 zone and conduit attributes.
+
+        Models that omit these attributes produce no new failures or warnings.
+        A dataflow may name a conduit that is not listed in ## Conduits.
+        """
+        if self._model is None:
+            raise RuntimeError("model not loaded")
+        m = self._model
+
+        for name, props in m.boundaries.items():
+            if "purdue_level" in props:
+                try:
+                    normalize_purdue_level(props.get("purdue_level"))
+                except OtModelError as exc:
+                    self._fail(f"Boundary '{name}': {exc}", section="Boundaries")
+            sl_t = None
+            sl_a = None
+            if "sl_t" in props:
+                try:
+                    sl_t = normalize_security_level(props.get("sl_t"), "sl_t")
+                except OtModelError as exc:
+                    self._fail(f"Boundary '{name}': {exc}", section="Boundaries")
+            if "sl_a" in props:
+                try:
+                    sl_a = normalize_security_level(props.get("sl_a"), "sl_a")
+                except OtModelError as exc:
+                    self._fail(f"Boundary '{name}': {exc}", section="Boundaries")
+            warning = sl_a_without_sl_t_warning(f"Boundary '{name}'", sl_t, sl_a)
+            if warning:
+                self._warn(warning)
+
+        for name, props in m.conduits.items():
+            sl_t = None
+            sl_a = None
+            if "sl_t" in props:
+                try:
+                    sl_t = normalize_security_level(props.get("sl_t"), "sl_t")
+                except OtModelError as exc:
+                    self._fail(f"Conduit '{name}': {exc}", section="Conduits")
+            if "sl_a" in props:
+                try:
+                    sl_a = normalize_security_level(props.get("sl_a"), "sl_a")
+                except OtModelError as exc:
+                    self._fail(f"Conduit '{name}': {exc}", section="Conduits")
+            warning = sl_a_without_sl_t_warning(f"Conduit '{name}'", sl_t, sl_a)
+            if warning:
+                self._warn(warning)
+
     def _check_severity_multipliers(self) -> None:
         if self._model is None:
             raise RuntimeError("model not loaded")
@@ -445,6 +507,7 @@ class ThreatModelValidator:
     def run(self) -> Tuple[int, int]:
         """Run all checks. Returns (failure_count, warning_count)."""
         print(f"\nValidating: {self.model_dir}\n")
+        self.warnings = []
         if not self._load_model():
             return (1, 0)
         self._load_custom_types()
@@ -482,12 +545,13 @@ class ThreatModelValidator:
         self._run_check(self._check_submodel_paths, "Submodel paths OK")
         self._run_check(self._check_english, "English-only content OK")
         self._run_check(self._check_severity_multipliers, "Severity multipliers OK")
+        self._run_check(self._check_ot_attributes, "OT zone and conduit attributes OK")
         failures = sum(1 for r in self.results if not r.passed)
         passed = sum(1 for r in self.results if r.passed)
         total = failures + passed
         print(f"\n{'─'*50}")
         print(f"Results: {passed}/{total} checks passed, {failures} failure(s)")
-        return (failures, 0)
+        return (failures, len(self.warnings))
 
 
 def validate_model_dir(model_dir: str, verbose: bool = False) -> Tuple[int, int]:
