@@ -42,7 +42,8 @@ class ModelParser:
             "## Dataflows": self._parse_dataflow,
             "## Protocol Styles": self._parse_protocol_style,
             "## Severity Multipliers": self._parse_severity_multiplier,
-            "## Custom Mitre Mapping": self._parse_custom_mitre
+            "## Custom Mitre Mapping": self._parse_custom_mitre,
+            "## Conduits": self._parse_conduit,
         }
                 # Mappings of string literals to PyTM enums
         self.classification_map = {
@@ -76,12 +77,15 @@ class ModelParser:
         # Pass 0: Parse ## Context (standalone key=value block, no list items)
         self._parse_context_section(lines)
 
-        # First Pass: Parse Boundaries, Actors, Servers, and Data
+        # First Pass: Parse Boundaries, Actors, Servers, Data, and Conduits.
+        # Conduits are registered here so ## Conduits is not silently skipped.
+        # Dataflows may name a conduit that is not declared; that is accepted.
         element_sections = {
             "## Boundaries": self._parse_boundary,
             "## Actors": self._parse_actor,
             "## Servers": self._parse_server,
             "## Data": self._parse_data,
+            "## Conduits": self._parse_conduit,
         }
         self._process_sections(lines, element_sections)
 
@@ -302,9 +306,12 @@ class ModelParser:
                 data_kwargs["credentialsLife"] = Lifetime.NONE
             
         self.threat_model.add_data(name, **data_kwargs)
-        
-        params_display = [f"{key}: {value.name if hasattr(value, 'name') else value}" for key, value in data_kwargs.items()]
-        logging.debug(f"   - Added Data: {name} ({', '.join(params_display)})")
+
+    def _parse_conduit(self, name: str, params_str: str):
+        """Parse one ## Conduits entry. The section only adds attributes."""
+        logging.debug(f"Parsing conduit '{name}' with params: {params_str}")
+        conduit_kwargs = self._parse_key_value_params(params_str)
+        self.threat_model.add_conduit(name, **conduit_kwargs)
 
     def _parse_dataflow(self, name: str, params_str: str):
         """Parses a dataflow from a name and a parameter string (can be multi-line)."""
